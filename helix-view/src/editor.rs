@@ -21,6 +21,7 @@ use helix_vcs::DiffProviderRegistry;
 use futures_util::stream::select_all::SelectAll;
 use futures_util::{future, StreamExt};
 use helix_lsp::{Call, LanguageServerId};
+use helix_teamtype::{RemoteCursor, TeamtypeClient};
 use tokio_stream::wrappers::UnboundedReceiverStream;
 
 use std::{
@@ -378,6 +379,7 @@ pub struct Config {
     #[serde(default)]
     pub search: SearchConfig,
     pub lsp: LspConfig,
+    pub teamtype: TeamtypeConfig,
     pub terminal: Option<TerminalConfig>,
     /// Column numbers at which to draw the rulers. Defaults to `[]`, meaning no rulers.
     pub rulers: Vec<u16>,
@@ -434,6 +436,24 @@ pub struct Config {
     pub buffer_picker: BufferPickerConfig,
     /// Whether to implicitly trust every workspace or not
     pub insecure: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "kebab-case", deny_unknown_fields)]
+pub struct TeamtypeConfig {
+    /// Enables Teamtype synchronization for files under a `.teamtype` directory.
+    pub enable: bool,
+    /// Command used to connect to the Teamtype daemon.
+    pub command: Vec<String>,
+}
+
+impl Default for TeamtypeConfig {
+    fn default() -> Self {
+        Self {
+            enable: true,
+            command: vec!["teamtype".to_string(), "client".to_string()],
+        }
+    }
 }
 
 #[derive(Debug, Default, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, Clone, Copy)]
@@ -1126,6 +1146,7 @@ impl Default for Config {
             undercurl: false,
             search: SearchConfig::default(),
             lsp: LspConfig::default(),
+            teamtype: TeamtypeConfig::default(),
             terminal: get_terminal_provider(),
             rulers: Vec::new(),
             whitespace: WhitespaceConfig::default(),
@@ -1186,6 +1207,20 @@ pub struct Breakpoint {
 use futures_util::stream::{Flatten, Once};
 
 type Diagnostics = BTreeMap<Uri, Vec<(lsp::Diagnostic, DiagnosticProvider)>>;
+
+#[derive(Debug, Clone)]
+pub struct TeamtypeDocumentState {
+    pub root: PathBuf,
+    pub uri: String,
+}
+
+#[derive(Default)]
+pub struct TeamtypeState {
+    pub clients: HashMap<PathBuf, TeamtypeClient>,
+    pub documents: HashMap<PathBuf, TeamtypeDocumentState>,
+    pub cursors: HashMap<String, RemoteCursor>,
+    pub following_user_id: Option<String>,
+}
 
 pub struct Editor {
     /// Current editing mode.
@@ -1256,6 +1291,7 @@ pub struct Editor {
     /// avoid calculating the cursor position multiple
     /// times during rendering and should not be set by other functions.
     pub handlers: Handlers,
+    pub teamtype: TeamtypeState,
 
     pub mouse_down_range: Option<Range>,
     pub cursor_cache: CursorCache,
@@ -1379,6 +1415,7 @@ impl Editor {
             config_events: unbounded_channel(),
             needs_redraw: false,
             handlers,
+            teamtype: TeamtypeState::default(),
             mouse_down_range: None,
             cursor_cache: CursorCache::default(),
             dir_stack: VecDeque::with_capacity(DIR_STACK_CAP),

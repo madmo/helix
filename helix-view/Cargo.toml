@@ -23,6 +23,7 @@ helix-loader = { path = "../helix-loader" }
 helix-lsp = { path = "../helix-lsp" }
 helix-dap = { path = "../helix-dap" }
 helix-vcs = { path = "../helix-vcs" }
+helix-teamtype = { path = "../helix-teamtype" }
 
 bitflags.workspace = true
 anyhow = "1"

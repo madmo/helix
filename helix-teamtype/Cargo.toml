@@ -1,0 +1,24 @@
+[package]
+name = "helix-teamtype"
+description = "Teamtype protocol and client utilities for Helix"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+categories.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[dependencies]
+helix-core = { path = "../helix-core" }
+helix-lsp = { path = "../helix-lsp" }
+tokio = { version = "1", features = ["process", "io-util", "rt", "macros", "time"] }
+
+anyhow = "1"
+log = "0.4"
+once_cell = "1.19"
+parking_lot = "0.12"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+url = "2.5.4"
