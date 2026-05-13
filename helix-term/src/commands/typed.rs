@@ -382,6 +382,17 @@ fn write_impl(
 ) -> anyhow::Result<()> {
     let config = cx.editor.config();
     let jobs = &mut cx.jobs;
+    let is_teamtype_managed = {
+        let (_view, doc) = current_ref!(cx.editor);
+        doc.path()
+            .is_some_and(|doc_path| crate::teamtype::is_tracked_path(cx.editor, doc_path))
+    };
+    if is_teamtype_managed && !options.force {
+        cx.editor
+            .set_status("Teamtype manages this file (use :w! to force save)");
+        return Ok(());
+    }
+
     let (view, doc) = current!(cx.editor);
 
     if doc.trim_trailing_whitespace() {
@@ -1225,6 +1236,64 @@ fn show_clipboard_provider(
 
     cx.editor
         .set_status(cx.editor.registers.clipboard_provider_name());
+    Ok(())
+}
+
+fn teamtype_info(
+    cx: &mut compositor::Context,
+    _args: Args,
+    event: PromptEvent,
+) -> anyhow::Result<()> {
+    if event != PromptEvent::Validate {
+        return Ok(());
+    }
+    cx.editor
+        .set_status(crate::teamtype::info_summary(cx.editor));
+    Ok(())
+}
+
+fn teamtype_jump_to_cursor(
+    cx: &mut compositor::Context,
+    args: Args,
+    event: PromptEvent,
+) -> anyhow::Result<()> {
+    if event != PromptEvent::Validate {
+        return Ok(());
+    }
+    crate::teamtype::jump_to_cursor(cx.editor, args.first())?;
+    Ok(())
+}
+
+fn teamtype_follow(
+    cx: &mut compositor::Context,
+    args: Args,
+    event: PromptEvent,
+) -> anyhow::Result<()> {
+    if event != PromptEvent::Validate {
+        return Ok(());
+    }
+
+    if args.first() == Some("off") {
+        crate::teamtype::set_follow_user(cx.editor, None);
+        cx.editor.set_status("Stopped following Teamtype cursor");
+        return Ok(());
+    }
+
+    let user_id = if let Some(user_id) = args.first() {
+        user_id.to_owned()
+    } else if let Some(existing) = crate::teamtype::followed_user_id(cx.editor) {
+        existing
+    } else {
+        crate::teamtype::current_cursor_ids(cx.editor)
+            .into_iter()
+            .next()
+            .ok_or_else(|| anyhow!("no Teamtype cursor available to follow"))?
+    };
+
+    crate::teamtype::set_follow_user(cx.editor, Some(user_id.clone()));
+    crate::teamtype::jump_to_cursor(cx.editor, Some(&user_id))?;
+    cx.editor
+        .set_status(format!("Following Teamtype cursor `{user_id}`"));
     Ok(())
 }
 
@@ -3462,6 +3531,39 @@ pub const TYPABLE_COMMAND_LIST: &[TypableCommand] = &[
         completer: CommandCompleter::none(),
         signature: Signature {
             positionals: (0, Some(0)),
+            ..Signature::DEFAULT
+        },
+    },
+    TypableCommand {
+        name: "teamtype-info",
+        aliases: &[],
+        doc: "Show Teamtype connection and cursor status.",
+        fun: teamtype_info,
+        completer: CommandCompleter::none(),
+        signature: Signature {
+            positionals: (0, Some(0)),
+            ..Signature::DEFAULT
+        },
+    },
+    TypableCommand {
+        name: "teamtype-jump-to-cursor",
+        aliases: &[],
+        doc: "Jump to a Teamtype cursor. Optionally pass a user id.",
+        fun: teamtype_jump_to_cursor,
+        completer: CommandCompleter::none(),
+        signature: Signature {
+            positionals: (0, Some(1)),
+            ..Signature::DEFAULT
+        },
+    },
+    TypableCommand {
+        name: "teamtype-follow",
+        aliases: &[],
+        doc: "Follow a Teamtype cursor. Optionally pass a user id, or `off` to stop following.",
+        fun: teamtype_follow,
+        completer: CommandCompleter::none(),
+        signature: Signature {
+            positionals: (0, Some(1)),
             ..Signature::DEFAULT
         },
     },

@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
   "helix-core",
+  "helix-teamtype",
   "helix-view",
   "helix-term",
   "helix-tui",
