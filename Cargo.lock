@@ -1536,6 +1536,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "helix-teamtype"
+version = "25.7.1"
+dependencies = [
+ "anyhow",
+ "helix-core",
+ "helix-lsp",
+ "log",
+ "once_cell",
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "tokio",
+ "url",
+]
+
+[[package]]
 name = "helix-term"
 version = "25.7.1"
 dependencies = [
@@ -1556,6 +1572,7 @@ dependencies = [
  "helix-loader",
  "helix-lsp",
  "helix-stdx",
+ "helix-teamtype",
  "helix-tui",
  "helix-vcs",
  "helix-view",
@@ -1634,6 +1651,7 @@ dependencies = [
  "helix-loader",
  "helix-lsp",
  "helix-stdx",
+ "helix-teamtype",
  "helix-tui",
  "helix-vcs",
  "kstring",

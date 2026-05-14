@@ -315,6 +315,17 @@ impl Application {
     where
         S: Stream<Item = std::io::Result<TerminalEvent>> + Unpin,
     {
+
+        // Teamtype event streams
+        let mut teamtype_stream = crate::teamtype::take_event_receiver()
+            .map(|receiver| tokio_stream::wrappers::ReceiverStream::new(receiver));
+        let mut teamtype_incoming_stream = crate::teamtype::take_incoming_receiver()
+            .map(|receiver| tokio_stream::wrappers::ReceiverStream::new(receiver));
+        let mut client_notification_stream = crate::teamtype::ClientNotificationStream::new();
+        
+        // Set up teamtype notification callback
+        helix_teamtype::set_client_notifications_notifier(crate::teamtype::notify_client_has_notifications);
+
         loop {
             if self.editor.should_close() {
                 return false;
@@ -324,6 +335,54 @@ impl Application {
 
             tokio::select! {
                 biased;
+                
+                // Outbound teamtype events (highest priority)
+                Some(event) = teamtype_stream.as_mut().unwrap().next(), if teamtype_stream.is_some() => {
+                    match event {
+                        crate::teamtype::OutboundEvent::Edit { path, delta } => {
+                            if let Some(tracked) = self.editor.teamtype.documents.get(&path).cloned() {
+                                if let Some(client) = self.editor.teamtype.clients.get_mut(&tracked.root) {
+                                    // Check connection state before sending
+                                    if !client.is_connected() {
+                                        log::warn!("Teamtype client not connected, dropping edit for {}", path.display());
+                                        self.editor.set_warning("Teamtype disconnected - edits not syncing".to_string());
+                                        continue;
+                                    }
+                                    
+                                    // Use timeout for send operation
+                                    match client.send_local_edit(&tracked.uri, delta).await {
+                                        Ok(_) => {}
+                                        Err(err) => {
+                                            client.mark_error();
+                                            log::error!("Teamtype edit send failed: {}", err);
+                                            self.editor.set_error(format!("Teamtype edit send failed: {err}"));
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                        crate::teamtype::OutboundEvent::Cursor { path, ranges } => {
+                            if let Some(tracked) = self.editor.teamtype.documents.get(&path).cloned() {
+                                if let Some(client) = self.editor.teamtype.clients.get_mut(&tracked.root) {
+                                    // Check connection state before sending
+                                    if !client.is_connected() {
+                                        continue;
+                                    }
+                                    
+                                    match client.send_cursor(&tracked.uri, ranges).await {
+                                        Ok(_) => {}
+                                        Err(err) => {
+                                            client.mark_error();
+                                            log::error!("Teamtype cursor send failed: {}", err);
+                                            // Don't show error to user for cursor updates - less critical
+                                            self.editor.set_warning(format!("Teamtype cursor sync failed: {err}"));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
 
                 Some(signal) = self.signals.next() => {
                     if !self.handle_signals(signal).await {
@@ -361,6 +420,72 @@ impl Application {
                             return true;
                         }
                     }
+                }
+                
+                // Incoming teamtype events (medium priority)  
+                Some((path, notification)) = teamtype_incoming_stream.as_mut().unwrap().next(), if teamtype_incoming_stream.is_some() => {
+                    use helix_teamtype::IncomingNotification;
+                    
+                    let mut changed = false;
+                    match notification {
+                        IncomingNotification::Edit(edit) => {
+                            // Process remote edit
+                            if let Some((doc_id, view_id)) = crate::teamtype::find_open_document(&self.editor, &path) {
+                                if let Some(doc) = self.editor.document_mut(doc_id) {
+                                    let transaction = helix_teamtype::convert::delta_to_transaction(doc.text(), &edit.delta);
+                                    changed = doc.apply_temporary(&transaction, view_id);
+                                }
+                            }
+                        }
+                        IncomingNotification::Cursor(cursor) => {
+                            // Process remote cursor
+                            let user_id = cursor.userid.clone();
+                            let remote_cursor = helix_teamtype::RemoteCursor {
+                                user_id: user_id.clone(),
+                                name: cursor.name,
+                                uri: cursor.uri.clone(),
+                                ranges: cursor.ranges.clone(),
+                            };
+                            self.editor.teamtype.cursors.insert(remote_cursor.user_id.clone(), remote_cursor);
+                            changed = crate::teamtype::refresh_remote_cursor_inlays(&mut self.editor);
+                            
+                            // Handle follow target
+                            if let Some(following_user_id) = &self.editor.teamtype.following_user_id {
+                                if following_user_id == &user_id {
+                                    if let Some(range) = cursor.ranges.first() {
+                                        use helix_lsp::util::lsp_pos_to_pos;
+                                        use helix_core::Selection;
+                                        use helix_lsp::OffsetEncoding;
+                                        use url::Url;
+                                        
+                                        if let Ok(url) = Url::parse(&cursor.uri) {
+                                            if let Ok(cursor_path) = url.to_file_path() {
+                                                if let Some((doc_id, view_id)) = crate::teamtype::find_open_document(&self.editor, &cursor_path) {
+                                                    if let Some(doc) = self.editor.document_mut(doc_id) {
+                                                        let start = lsp_pos_to_pos(doc.text(), range.start, OffsetEncoding::Utf32);
+                                                        let end = lsp_pos_to_pos(doc.text(), range.end, OffsetEncoding::Utf32);
+                                                        if let (Some(anchor), Some(head)) = (start, end) {
+                                                            doc.set_selection(view_id, Selection::single(anchor, head));
+                                                            changed = true;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    
+                    if changed {
+                        self.render().await;
+                    }
+                }
+                
+                // Client notifications (lowest priority)
+                Some(_) = client_notification_stream.next() => {
+                    crate::teamtype::poll_and_send_incoming_events(&mut self.editor).await;
                 }
             }
 

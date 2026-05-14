@@ -149,6 +149,8 @@ pub struct Document {
     ///
     /// To know if they're up-to-date, check the `id` field in `DocumentInlayHints`.
     pub(crate) inlay_hints: HashMap<ViewId, DocumentInlayHints>,
+    /// Remote cursor labels rendered inline, by view.
+    pub(crate) remote_cursor_inlay_hints: HashMap<ViewId, Vec<InlineAnnotation>>,
     /// Jump label overlays for each view.
     pub(crate) jump_labels: HashMap<ViewId, Vec<Overlay>>,
     /// LSP document highlights for each view, stored as char ranges.
@@ -731,6 +733,7 @@ impl Document {
             text,
             selections: HashMap::default(),
             inlay_hints: HashMap::default(),
+            remote_cursor_inlay_hints: HashMap::default(),
             inlay_hints_oudated: false,
             view_data: Default::default(),
             indent_style: DEFAULT_INDENT,
@@ -1425,6 +1428,7 @@ impl Document {
     pub fn remove_view(&mut self, view_id: ViewId) {
         self.selections.remove(&view_id);
         self.inlay_hints.remove(&view_id);
+        self.remote_cursor_inlay_hints.remove(&view_id);
         self.jump_labels.remove(&view_id);
         self.document_highlights.remove(&view_id);
         self.document_highlight_controllers.remove(&view_id);
@@ -1577,6 +1581,9 @@ impl Document {
             apply_inlay_hint_changes(parameter_inlay_hints);
             apply_inlay_hint_changes(other_inlay_hints);
             apply_inlay_hint_changes(padding_after_inlay_hints);
+        }
+        for annotations in self.remote_cursor_inlay_hints.values_mut() {
+            apply_inlay_hint_changes(annotations);
         }
 
         for highlights in self.document_highlights.values_mut() {
@@ -2357,6 +2364,23 @@ impl Document {
     /// Set the inlay hints for this document and `view_id`.
     pub fn set_inlay_hints(&mut self, view_id: ViewId, inlay_hints: DocumentInlayHints) {
         self.inlay_hints.insert(view_id, inlay_hints);
+    }
+
+    pub fn set_remote_cursor_inlay_hints(
+        &mut self,
+        view_id: ViewId,
+        remote_cursor_inlay_hints: Vec<InlineAnnotation>,
+    ) {
+        if remote_cursor_inlay_hints.is_empty() {
+            self.remote_cursor_inlay_hints.remove(&view_id);
+        } else {
+            self.remote_cursor_inlay_hints
+                .insert(view_id, remote_cursor_inlay_hints);
+        }
+    }
+
+    pub fn clear_all_remote_cursor_inlay_hints(&mut self) {
+        self.remote_cursor_inlay_hints.clear();
     }
 
     pub fn set_jump_labels(&mut self, view_id: ViewId, labels: Vec<Overlay>) {

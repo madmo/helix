@@ -476,6 +476,11 @@ impl View {
                 .add_inline_annotations(other_inlay_hints, other_style)
                 .add_inline_annotations(padding_after_inlay_hints, None);
         };
+
+        if let Some(remote_cursor_inlay_hints) = doc.remote_cursor_inlay_hints.get(&self.id) {
+            let style = theme.and_then(|t| t.find_highlight("ui.virtual.inlay-hint.parameter"));
+            text_annotations.add_inline_annotations(remote_cursor_inlay_hints, style);
+        }
         let config = doc.config.load();
 
         if config.lsp.display_color_swatches {
