@@ -70,14 +70,19 @@ pub fn close_document(editor: &mut Editor, path: &Path) -> Result<()> {
 }
 
 pub fn send_edit(path: &Path, old_text: &Rope, changes: &ChangeSet) -> Result<()> {
-    let delta = changeset_to_delta(old_text, changes);
-    if delta.is_empty() {
+    let deltas = changeset_to_delta(old_text, changes);
+    if deltas.is_empty() {
         return Ok(());
     }
-    OUTBOUND_EVENTS.lock().push_back(OutboundEvent::Edit {
-        path: path.to_path_buf(),
-        delta,
-    });
+
+    // This is a workaround since teamtype currently does not support edit events with multiple deltas
+    for delta in deltas {
+        OUTBOUND_EVENTS.lock().push_back(OutboundEvent::Edit {
+            path: path.to_path_buf(),
+            delta: vec![delta],
+        });
+    }
+
     Ok(())
 }
 
