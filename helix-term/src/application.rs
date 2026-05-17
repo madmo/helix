@@ -315,9 +315,8 @@ impl Application {
     where
         S: Stream<Item = std::io::Result<TerminalEvent>> + Unpin,
     {
-        let mut teamtype_poll = tokio::time::interval(std::time::Duration::from_millis(50));
-        teamtype_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-
+        let input_receiver = self.editor.teamtype.input_receiver.clone();
+        let mut input_receiver = input_receiver.lock().await;
         loop {
             if self.editor.should_close() {
                 return false;
@@ -365,8 +364,11 @@ impl Application {
                         }
                     }
                 }
-                _ = teamtype_poll.tick() => {
-                    if crate::teamtype::poll_all(&mut self.editor) {
+                event = crate::teamtype::next_outbound_event() => {
+                    crate::teamtype::handle_outbound_event(&mut self.editor, event);
+                }
+                Some(event) = input_receiver.recv() => {
+                    if crate::teamtype::handle_input_event(&mut self.editor, event) {
                         self.render().await;
                     }
                 }

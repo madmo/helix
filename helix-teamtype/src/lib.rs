@@ -13,3 +13,10 @@ pub fn find_teamtype_root(path: &Path) -> Option<PathBuf> {
         .find(|ancestor| ancestor.join(".teamtype").is_dir())
         .map(Path::to_path_buf)
 }
+
+/// A notification from Teamtype along with the root directory it came from
+#[derive(Debug, Clone)]
+pub struct InputEvent {
+    pub root: PathBuf,
+    pub notification: IncomingNotification,
+}

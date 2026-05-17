@@ -31,8 +31,8 @@ pub(super) fn register_hooks(_handlers: &Handlers) {
                 .editor
                 .set_warning(format!("Teamtype open failed: {error}"));
         } else {
-            let changed = crate::teamtype::poll_all(event.editor)
-                || crate::teamtype::refresh_remote_cursor_inlays(event.editor);
+            crate::teamtype::handle_all_outbound_events(event.editor);
+            let changed = crate::teamtype::refresh_remote_cursor_inlays(event.editor);
             if changed {
                 event.editor.needs_redraw = true;
             }

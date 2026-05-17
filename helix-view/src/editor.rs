@@ -21,7 +21,7 @@ use helix_vcs::DiffProviderRegistry;
 use futures_util::stream::select_all::SelectAll;
 use futures_util::{future, StreamExt};
 use helix_lsp::{Call, LanguageServerId};
-use helix_teamtype::{RemoteCursor, TeamtypeClient};
+use helix_teamtype::{InputEvent, RemoteCursor, TeamtypeClient};
 use tokio_stream::wrappers::UnboundedReceiverStream;
 
 use std::{
@@ -37,7 +37,10 @@ use std::{
 };
 
 use tokio::{
-    sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender},
+    sync::{
+        mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender},
+        Mutex,
+    },
     time::{sleep, Duration, Instant, Sleep},
 };
 
@@ -1214,12 +1217,27 @@ pub struct TeamtypeDocumentState {
     pub uri: String,
 }
 
-#[derive(Default)]
 pub struct TeamtypeState {
     pub clients: HashMap<PathBuf, TeamtypeClient>,
     pub documents: HashMap<PathBuf, TeamtypeDocumentState>,
     pub cursors: HashMap<String, RemoteCursor>,
     pub following_user_id: Option<String>,
+    pub input_sender: UnboundedSender<InputEvent>,
+    pub input_receiver: Arc<Mutex<UnboundedReceiver<InputEvent>>>,
+}
+
+impl Default for TeamtypeState {
+    fn default() -> Self {
+        let (sender, receiver) = unbounded_channel();
+        Self {
+            clients: HashMap::new(),
+            documents: HashMap::new(),
+            cursors: HashMap::new(),
+            following_user_id: None,
+            input_sender: sender,
+            input_receiver: Arc::new(Mutex::new(receiver)),
+        }
+    }
 }
 
 pub struct Editor {

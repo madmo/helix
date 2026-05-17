@@ -3,18 +3,21 @@ use helix_core::{text_annotations::InlineAnnotation, ChangeSet, Rope, Selection}
 use helix_lsp::{lsp, util::lsp_pos_to_pos, OffsetEncoding};
 use helix_teamtype::{
     convert::{changeset_to_delta, delta_to_transaction, selection_to_ranges},
-    find_teamtype_root, IncomingNotification, TeamtypeClient,
+    find_teamtype_root, IncomingNotification, InputEvent, TeamtypeClient,
 };
 use helix_view::{editor::TeamtypeDocumentState, DocumentId, Editor, ViewId};
 use once_cell::sync::Lazy;
-use parking_lot::Mutex;
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::HashMap,
     path::{Path, PathBuf},
+};
+use tokio::sync::{
+    mpsc::{UnboundedReceiver, UnboundedSender},
+    Mutex,
 };
 use url::Url;
 
-enum OutboundEvent {
+pub enum OutboundEvent {
     Edit {
         path: PathBuf,
         delta: helix_teamtype::protocol::Delta,
@@ -25,8 +28,13 @@ enum OutboundEvent {
     },
 }
 
-static OUTBOUND_EVENTS: Lazy<Mutex<VecDeque<OutboundEvent>>> =
-    Lazy::new(|| Mutex::new(VecDeque::new()));
+static OUTBOUND_EVENTS: Lazy<(
+    UnboundedSender<OutboundEvent>,
+    Mutex<UnboundedReceiver<OutboundEvent>>,
+)> = Lazy::new(|| {
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    (tx, Mutex::new(rx))
+});
 
 pub fn is_tracked_path(editor: &Editor, path: &Path) -> bool {
     editor.teamtype.documents.contains_key(path)
@@ -43,7 +51,7 @@ pub fn open_document(
     let uri = path_to_uri(path)?;
 
     if !editor.teamtype.clients.contains_key(&root) {
-        let client = TeamtypeClient::connect(command, &root)?;
+        let client = TeamtypeClient::connect(command, &root, editor.teamtype.input_sender.clone())?;
         editor.teamtype.clients.insert(root.clone(), client);
     }
     let client = editor
@@ -77,10 +85,13 @@ pub fn send_edit(path: &Path, old_text: &Rope, changes: &ChangeSet) -> Result<()
 
     // This is a workaround since teamtype currently does not support edit events with multiple deltas
     for delta in deltas {
-        OUTBOUND_EVENTS.lock().push_back(OutboundEvent::Edit {
-            path: path.to_path_buf(),
-            delta: vec![delta],
-        });
+        OUTBOUND_EVENTS
+            .0
+            .send(OutboundEvent::Edit {
+                path: path.to_path_buf(),
+                delta: vec![delta],
+            })
+            .unwrap();
     }
 
     Ok(())
@@ -88,117 +99,135 @@ pub fn send_edit(path: &Path, old_text: &Rope, changes: &ChangeSet) -> Result<()
 
 pub fn send_cursor(path: &Path, text: &Rope, selection: &Selection) -> Result<()> {
     let ranges = selection_to_ranges(text, selection);
-    OUTBOUND_EVENTS.lock().push_back(OutboundEvent::Cursor {
-        path: path.to_path_buf(),
-        ranges,
-    });
+    OUTBOUND_EVENTS
+        .0
+        .send(OutboundEvent::Cursor {
+            path: path.to_path_buf(),
+            ranges,
+        })
+        .unwrap();
     Ok(())
 }
 
-pub fn poll_all(editor: &mut Editor) -> bool {
-    let outbound: Vec<_> = OUTBOUND_EVENTS.lock().drain(..).collect();
-    for event in outbound {
-        match event {
-            OutboundEvent::Edit { path, delta } => {
-                if let Some(tracked) = editor.teamtype.documents.get(&path).cloned() {
-                    if let Some(client) = editor.teamtype.clients.get_mut(&tracked.root) {
-                        if let Err(err) = client.send_local_edit(&tracked.uri, delta) {
-                            editor.set_warning(format!("Teamtype edit send failed: {err}"));
-                        }
+pub async fn next_outbound_event() -> OutboundEvent {
+    OUTBOUND_EVENTS.1.lock().await.recv().await.unwrap()
+}
+
+pub fn handle_outbound_event(editor: &mut Editor, event: OutboundEvent) {
+    match event {
+        OutboundEvent::Edit { path, delta } => {
+            if let Some(tracked) = editor.teamtype.documents.get(&path).cloned() {
+                if let Some(client) = editor.teamtype.clients.get_mut(&tracked.root) {
+                    if let Err(err) = client.send_local_edit(&tracked.uri, delta) {
+                        editor.set_warning(format!("Teamtype edit send failed: {err}"));
                     }
                 }
             }
-            OutboundEvent::Cursor { path, ranges } => {
-                if let Some(tracked) = editor.teamtype.documents.get(&path).cloned() {
-                    if let Some(client) = editor.teamtype.clients.get_mut(&tracked.root) {
-                        if let Err(err) = client.send_cursor(&tracked.uri, ranges) {
-                            editor.set_warning(format!("Teamtype cursor send failed: {err}"));
-                        }
+        }
+        OutboundEvent::Cursor { path, ranges } => {
+            if let Some(tracked) = editor.teamtype.documents.get(&path).cloned() {
+                if let Some(client) = editor.teamtype.clients.get_mut(&tracked.root) {
+                    if let Err(err) = client.send_cursor(&tracked.uri, ranges) {
+                        editor.set_warning(format!("Teamtype cursor send failed: {err}"));
                     }
                 }
             }
         }
     }
+}
 
-    let (pending_edits, follow_target, had_cursor_update) = {
-        let mut uri_to_path = HashMap::new();
-        for (path, tracked) in &editor.teamtype.documents {
-            uri_to_path.insert((tracked.root.clone(), tracked.uri.clone()), path.clone());
+pub fn handle_all_outbound_events(editor: &mut Editor) {
+    if let Ok(mut events) = OUTBOUND_EVENTS.1.try_lock() {
+        loop {
+            let Ok(event) = events.try_recv() else {
+                break;
+            };
+
+            handle_outbound_event(editor, event);
         }
+    }
+}
 
-        let mut pending_edits = Vec::new();
-        let mut cursor_updates = Vec::new();
-        for (root, client) in &mut editor.teamtype.clients {
-            for notification in client.pop_notifications() {
-                match notification {
-                    IncomingNotification::Edit(edit) => {
-                        let key = (root.clone(), edit.uri.clone());
-                        if let Some(path) = uri_to_path.get(&key) {
-                            client.accept_remote_edit(&edit.uri);
-                            pending_edits.push((path.clone(), edit.delta));
-                        }
-                    }
-                    IncomingNotification::Cursor(cursor) => {
-                        cursor_updates.push(helix_teamtype::RemoteCursor {
-                            user_id: cursor.userid,
-                            name: cursor.name,
-                            uri: cursor.uri,
-                            ranges: cursor.ranges,
-                        });
+pub fn handle_input_event(editor: &mut Editor, event: InputEvent) -> bool {
+    let InputEvent { root, notification } = event;
+    let mut changed = false;
+
+    match notification {
+        IncomingNotification::Edit(edit) => {
+            // Accept the remote edit to update the revision tracking
+            if let Some(client) = editor.teamtype.clients.get_mut(&root) {
+                client.accept_remote_edit(&edit.uri);
+            }
+
+            // Find the path for this URI and root
+            let path = editor
+                .teamtype
+                .documents
+                .iter()
+                .find(|(_, tracked)| tracked.root == root && tracked.uri == edit.uri)
+                .map(|(path, _)| path.clone());
+
+            if let Some(path) = path {
+                if let Some((doc_id, view_id)) = find_open_document(editor, &path) {
+                    if let Some(doc) = editor.document_mut(doc_id) {
+                        let transaction = delta_to_transaction(doc.text(), &edit.delta);
+                        changed |= doc.apply_temporary(&transaction, view_id);
                     }
                 }
             }
         }
-
-        let had_cursor_update = !cursor_updates.is_empty();
-        for cursor in cursor_updates {
+        IncomingNotification::Cursor(cursor) => {
+            // Update the remote cursor
+            let remote_cursor = helix_teamtype::RemoteCursor {
+                user_id: cursor.userid.clone(),
+                name: cursor.name,
+                uri: cursor.uri,
+                ranges: cursor.ranges,
+            };
             editor
                 .teamtype
                 .cursors
-                .insert(cursor.user_id.clone(), cursor);
-        }
+                .insert(remote_cursor.user_id.clone(), remote_cursor);
+            changed |= update_remote_cursor_inlays(editor);
 
-        let follow_target = editor
-            .teamtype
-            .following_user_id
-            .as_ref()
-            .and_then(|user_id| editor.teamtype.cursors.get(user_id))
-            .and_then(|cursor| {
-                Url::parse(&cursor.uri)
-                    .ok()
-                    .and_then(|url| url.to_file_path().ok())
-                    .and_then(|path| cursor.ranges.first().copied().map(|range| (path, range)))
-            });
-
-        (pending_edits, follow_target, had_cursor_update)
-    };
-
-    let mut changed = false;
-    for (path, delta) in pending_edits {
-        let Some((doc_id, view_id)) = find_open_document(editor, &path) else {
-            continue;
-        };
-        if let Some(doc) = editor.document_mut(doc_id) {
-            let transaction = delta_to_transaction(doc.text(), &delta);
-            changed |= doc.apply_temporary(&transaction, view_id);
-        }
-    }
-
-    if let Some((path, range)) = follow_target {
-        if let Some((doc_id, view_id)) = find_open_document(editor, &path) {
-            if let Some(doc) = editor.document_mut(doc_id) {
-                let start = lsp_pos_to_pos(doc.text(), range.start, OffsetEncoding::Utf32);
-                let end = lsp_pos_to_pos(doc.text(), range.end, OffsetEncoding::Utf32);
-                if let (Some(anchor), Some(head)) = (start, end) {
-                    doc.set_selection(view_id, Selection::single(anchor, head));
-                    changed = true;
+            // Check if we should follow this cursor
+            if let Some(following_user_id) = &editor.teamtype.following_user_id {
+                if following_user_id == &cursor.userid {
+                    if let Some(remote_cursor) = editor.teamtype.cursors.get(following_user_id) {
+                        if let Some((path, range)) = Url::parse(&remote_cursor.uri)
+                            .ok()
+                            .and_then(|url| url.to_file_path().ok())
+                            .and_then(|path| {
+                                remote_cursor
+                                    .ranges
+                                    .first()
+                                    .copied()
+                                    .map(|range| (path, range))
+                            })
+                        {
+                            if let Some((doc_id, view_id)) = find_open_document(editor, &path) {
+                                if let Some(doc) = editor.document_mut(doc_id) {
+                                    let start = lsp_pos_to_pos(
+                                        doc.text(),
+                                        range.start,
+                                        OffsetEncoding::Utf32,
+                                    );
+                                    let end = lsp_pos_to_pos(
+                                        doc.text(),
+                                        range.end,
+                                        OffsetEncoding::Utf32,
+                                    );
+                                    if let (Some(anchor), Some(head)) = (start, end) {
+                                        doc.set_selection(view_id, Selection::single(anchor, head));
+                                        changed = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
-    }
-
-    if had_cursor_update {
-        changed |= update_remote_cursor_inlays(editor);
     }
 
     changed

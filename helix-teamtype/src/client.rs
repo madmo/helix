@@ -2,9 +2,9 @@ use anyhow::{anyhow, Context, Result};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::HashMap,
     io::{BufRead, BufReader, BufWriter, Write},
-    path::Path,
+    path::{Path, PathBuf},
     process::{Child, ChildStdin, ChildStdout, Command, Stdio},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -12,12 +12,14 @@ use std::{
     },
     thread,
 };
+use tokio::sync::mpsc::UnboundedSender;
 
 use crate::{
     protocol::{
         CloseParams, CursorParams, EditParams, IncomingCursorParams, IncomingEditParams, OpenParams,
     },
     state::TeamtypeFileState,
+    InputEvent,
 };
 
 #[derive(Debug, Clone)]
@@ -31,7 +33,10 @@ pub struct TeamtypeClient {
     stdin: Mutex<BufWriter<ChildStdin>>,
     next_id: AtomicU64,
     file_states: HashMap<String, TeamtypeFileState>,
-    notifications: Arc<Mutex<VecDeque<IncomingNotification>>>,
+    #[allow(dead_code)]
+    root: PathBuf,
+    #[allow(dead_code)]
+    input_sender: UnboundedSender<InputEvent>,
     shutdown: Arc<AtomicBool>,
 }
 
@@ -44,7 +49,11 @@ impl Drop for TeamtypeClient {
 }
 
 impl TeamtypeClient {
-    pub fn connect(command: &[String], root: &Path) -> Result<Self> {
+    pub fn connect(
+        command: &[String],
+        root: &Path,
+        input_sender: UnboundedSender<InputEvent>,
+    ) -> Result<Self> {
         let (executable, args) = command
             .split_first()
             .ok_or_else(|| anyhow!("teamtype command must not be empty"))?;
@@ -77,8 +86,8 @@ impl TeamtypeClient {
             .ok_or_else(|| anyhow!("failed to capture Teamtype stderr"))?;
 
         let shutdown = Arc::new(AtomicBool::new(false));
-        let notifications = Arc::new(Mutex::new(VecDeque::new()));
-        spawn_reader(stdout, Arc::clone(&notifications), Arc::clone(&shutdown));
+        let root = root.to_path_buf();
+        spawn_reader(stdout, root.clone(), input_sender.clone(), shutdown.clone());
         spawn_stderr_logger(stderr);
 
         Ok(Self {
@@ -86,7 +95,8 @@ impl TeamtypeClient {
             stdin: Mutex::new(BufWriter::new(stdin)),
             next_id: AtomicU64::new(1),
             file_states: HashMap::new(),
-            notifications,
+            root,
+            input_sender,
             shutdown,
         })
     }
@@ -150,16 +160,6 @@ impl TeamtypeClient {
         }
     }
 
-    pub fn pop_notifications(&self) -> Vec<IncomingNotification> {
-        match self.notifications.lock() {
-            Ok(mut queue) => queue.drain(..).collect(),
-            Err(e) => {
-                log::error!("teamtype notifications mutex poisoned, recovering");
-                e.into_inner().drain(..).collect()
-            }
-        }
-    }
-
     fn send_request<T: serde::Serialize>(&self, method: &str, params: T) -> Result<()> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         self.send_jsonrpc(json!({
@@ -203,7 +203,8 @@ struct JsonRpcNotification {
 
 fn spawn_reader(
     stdout: ChildStdout,
-    notifications: Arc<Mutex<VecDeque<IncomingNotification>>>,
+    root: PathBuf,
+    input_sender: UnboundedSender<InputEvent>,
     shutdown: Arc<AtomicBool>,
 ) {
     thread::spawn(move || {
@@ -226,11 +227,13 @@ fn spawn_reader(
                     .map(IncomingNotification::Cursor),
                 _ => None,
             };
-            if let Some(message) = parsed {
-                match notifications.lock() {
-                    Ok(mut queue) => queue.push_back(message),
-                    Err(e) => e.into_inner().push_back(message),
-                }
+            if let Some(notification) = parsed {
+                // Send the notification through the channel with the root
+                let event = InputEvent {
+                    root: root.clone(),
+                    notification,
+                };
+                let _ = input_sender.send(event);
             }
         }
     });
